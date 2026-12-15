@@ -1,6 +1,6 @@
-# A probe, on a branch of a fork only (not for main): what the renderer's GPU tests do on GitHub's hosted runners,
-# which have no GPU. Linux x86-64 with Mesa's software Vulkan device (it has ray queries), macOS with whatever
-# Metal device the runner's virtual machine has. Every job ends green: the results are its summary and its artifact.
+# A probe, on a branch of a fork only (not for main): what the renderer's GPU tests do on GitHub's hosted Linux
+# runners, which have no GPU, with Mesa's software Vulkan device at a pinned release (.github/actions/lavapipe: it
+# has ray queries). Every test job ends green: the results are its summary and its artifact.
 name: gpu-probe
 
 on:
@@ -20,7 +20,15 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  # The renderer and its unit-test binary, built once for the Linux jobs.
+  # The software Vulkan device, built or found built.
+  lavapipe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/lavapipe
+
+  # The renderer and its unit-test binary, built once for the test jobs.
   build:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -47,24 +55,26 @@ jobs:
 
   # Each unit test in a process of its own, hardware ray queries on the software device.
   unit:
-    needs: build
+    needs: [build, lavapipe]
     runs-on: ubuntu-26.04
-    timeout-minutes: 300
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
+      - &lavapipe
+        uses: ./.github/actions/lavapipe
       - &linux-device
-        name: the software Vulkan device, and the build
+        name: the build, and what the machine is
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install -y -qq --no-install-recommends vulkan-tools
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n probe-bins -D "$RUNNER_TEMP/bins"
           tar -xzf "$RUNNER_TEMP/bins/probe-bins.tgz" -C "$GITHUB_WORKSPACE"
           .github/probe/machine.sh
-      - run: .github/probe/unit-each.sh ${{ matrix.shard }} 4 hw
+      - run: .github/probe/unit-each.sh ${{ matrix.shard }} 8 hw
       - &results
         if: always()
         uses: actions/upload-artifact@v7
@@ -73,19 +83,20 @@ jobs:
           path: ${{ runner.temp }}/probe-results
           retention-days: 14
 
-  # The unit tests as CI runs them, one process: with hardware ray queries, and under software traversal.
+  # The unit tests as CI runs them, one process.
   unit-whole:
-    needs: build
+    needs: [build, lavapipe]
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
-        hwrt: ["1", "0"]
+        hwrt: ["1"]
     env:
       THREERT_HWRT: ${{ matrix.hwrt }}
     steps:
       - uses: actions/checkout@v7
+      - *lavapipe
       - *linux-device
       - run: |
           set +e
@@ -107,9 +118,9 @@ jobs:
 
   # The render tests, a renderer process a group: hardware ray queries on the software device.
   render-hw:
-    needs: build
+    needs: [build, lavapipe]
     runs-on: ubuntu-26.04
-    timeout-minutes: 340
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -122,53 +133,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - *lavapipe
       - *linux-device
       - run: .github/probe/render-groups.sh ${{ matrix.shard }} 8 hw
-      - *results
-
-  # The same under software traversal (what a browser has).
-  render-sw:
-    needs: build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 340
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    env:
-      THREERT_HWRT: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - *node
-      - run: npm ci
-      - *linux-device
-      - run: .github/probe/render-groups.sh ${{ matrix.shard }} 4 sw
-      - *results
-
-  # A hosted Mac: does the renderer build there, what device has it, and what do the tests do on it.
-  macos:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 340
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-26]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/cargo-cache
-        with:
-          workspaces: renderer
-          key: ${{ matrix.os }}
-      - run: cd renderer && cargo build --release --locked
-      - run: .github/probe/machine.sh
-      - name: the unit-test binary
-        run: |
-          cd renderer
-          cargo test --release --locked --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          bin=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.target.kind | index("lib"))) | .executable' "$RUNNER_TEMP/build.json" | tail -1)
-          echo "${bin#"$GITHUB_WORKSPACE"/}" | tee "$GITHUB_WORKSPACE/probe-unit-bin.txt"
-      - run: .github/probe/unit-each.sh 0 1 mac
-      - *node
-      - run: npm ci
-      - run: .github/probe/render-groups.sh 0 1 mac
       - *results
